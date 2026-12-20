@@ -165,11 +165,154 @@ struct IOSSelectionTapTests {
         #expect(!view.selection.active)
     }
 
+    @Test
+    func selectionPanIdentityIsVisibleInsideAddGestureRecognizer() throws {
+        let view = makeView()
+        tap(view, count: 2, column: 1)
+
+        let pan = try #require(view.panSelectionGesture)
+        #expect(view.observedSelectionPanOnAdd === pan)
+        #expect(view.singleTapGesture != nil)
+        #expect(view.doubleTapGesture != nil)
+        #expect(view.tripleTapGesture != nil)
+    }
+
+    @Test
+    func handleDragEndDefersContextMenuUntilNextMainQueueTurn() async {
+        let view = makeView()
+        tap(view, count: 2, column: 1)
+        let initialPosition = view.lastLongSelect
+        let initialRegion = view.lastLongSelectRegion
+
+        let pan = makeSelectionPan(view, column: 4, row: 0)
+        pan.state = .began
+        view.panSelectionHandler(pan)
+
+        pan.point = point(in: view, column: 10, row: 0)
+        pan.state = .changed
+        view.panSelectionHandler(pan)
+
+        pan.state = .ended
+        view.panSelectionHandler(pan)
+
+        // Must not synchronously re-present inside touchesEnded; wait for next turn.
+        #expect(view.lastLongSelect == initialPosition)
+        #expect(view.lastLongSelectRegion == initialRegion)
+
+        await flushMainQueue()
+
+        #expect(view.selection.active)
+        #expect(view.lastLongSelect == Position(col: 10, row: 0))
+        #expect(view.lastLongSelectRegion == view.makeContextMenuRegionForSelection())
+        #expect(!view.lastLongSelectRegion.isEmpty)
+    }
+
+    @Test(arguments: ["clearSelection", "singleTap", "copy", "newDrag", "close", "detach"])
+    func staleDeferredSelectionMenuIsCancelled(reason: String) async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        let view = makeView()
+        window.addSubview(view)
+        defer { view.updateUiClosed() }
+
+        tap(view, count: 2, column: 1)
+        let sentinelPosition = Position(col: 0, row: 0)
+        let sentinelRegion = CGRect(x: 1, y: 2, width: 3, height: 4)
+        view.lastLongSelect = sentinelPosition
+        view.lastLongSelectRegion = sentinelRegion
+
+        let pan = makeSelectionPan(view, column: 4, row: 0)
+        pan.state = .began
+        view.panSelectionHandler(pan)
+        pan.point = point(in: view, column: 10, row: 0)
+        pan.state = .changed
+        view.panSelectionHandler(pan)
+        pan.state = .ended
+        view.panSelectionHandler(pan)
+
+        switch reason {
+        case "clearSelection":
+            view.clearSelection()
+        case "singleTap":
+            view.singleTap(makeTap(view, count: 1, column: 15))
+        case "copy":
+            view.copy(nil)
+        case "newDrag":
+            pan.state = .began
+            view.panSelectionHandler(pan)
+        case "close":
+            view.updateUiClosed()
+        default:
+            view.removeFromSuperview()
+        }
+
+        await flushMainQueue()
+
+        #expect(view.lastLongSelect == sentinelPosition)
+        #expect(view.lastLongSelectRegion == sentinelRegion)
+    }
+
+    @Test
+    func selectionMenuRegionNormalizesCollapsedMultilineAndViewportClipping() {
+        let outer = UIScrollView(frame: CGRect(x: 0, y: 0, width: 120, height: 80))
+        outer.clipsToBounds = true
+        let view = makeView()
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        view.feed(text: "\r\nsecond line\r\nthird line")
+        outer.addSubview(view)
+        outer.contentSize = view.frame.size
+        outer.contentOffset = CGPoint(x: 40, y: 0)
+
+        let cell = view.cellDimension
+
+        // Collapsed single-cell selection stays non-empty.
+        view.setSelectionRange(start: Position(col: 8, row: 0), end: Position(col: 8, row: 0))
+        let collapsed = view.makeContextMenuRegionForSelection()
+        #expect(collapsed.width == cell.width)
+        #expect(collapsed.height == cell.height)
+
+        // Reversed single-line selection normalizes start/end without negative width.
+        view.setSelectionRange(start: Position(col: 12, row: 0), end: Position(col: 8, row: 0))
+        let reversed = view.makeContextMenuRegionForSelection()
+        #expect(reversed.minX == CGFloat(8) * cell.width)
+        #expect(reversed.width == CGFloat(4) * cell.width)
+        #expect(reversed.height == cell.height)
+
+        // Multiline selection starts at column 0 and clips to the visible outer viewport.
+        view.setSelectionRange(start: Position(col: 6, row: 0), end: Position(col: 3, row: 2))
+        let multiline = view.makeContextMenuRegionForSelection()
+        #expect(multiline.minX == 40)
+        #expect(multiline.maxX == 160)
+        #expect(multiline.minY == 0)
+        #expect(multiline.height == min(CGFloat(3) * cell.height, 80))
+    }
+
     private func makeView() -> SelectionPolicyTerminalView {
         let view = SelectionPolicyTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
         view.allowMouseReporting = false
         view.feed(text: "hello world")
         return view
+    }
+
+    private func point(in view: TerminalView, column: Int, row: Int) -> CGPoint {
+        CGPoint(
+            x: (CGFloat(column) + 0.5) * view.cellDimension.width,
+            y: (CGFloat(row) + 0.5) * view.cellDimension.height
+        )
+    }
+
+    private func makeSelectionPan(_ view: TerminalView, column: Int, row: Int) -> TestSelectionPan {
+        let pan = TestSelectionPan()
+        pan.point = point(in: view, column: column, row: row)
+        view.addGestureRecognizer(pan)
+        return pan
+    }
+
+    private func flushMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
     }
 
     @discardableResult
@@ -200,13 +343,34 @@ struct IOSSelectionTapTests {
 private final class SelectionPolicyTerminalView: TerminalView {
     var allowsSelection = true
     var checkedPositions: [Position] = []
+    weak var observedSelectionPanOnAdd: UIPanGestureRecognizer?
 
     override var canBecomeFirstResponder: Bool { false }
+
+    override func addGestureRecognizer(_ gestureRecognizer: UIGestureRecognizer) {
+        super.addGestureRecognizer(gestureRecognizer)
+        if gestureRecognizer === panSelectionGesture, let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            observedSelectionPanOnAdd = pan
+        }
+    }
 
     override func shouldBeginSelection(at position: Position) -> Bool {
         checkedPositions.append(position)
         return allowsSelection && super.shouldBeginSelection(at: position)
     }
+}
+
+@MainActor
+private final class TestSelectionPan: UIPanGestureRecognizer {
+    var point = CGPoint.zero
+    private var reportedState = UIGestureRecognizer.State.possible
+
+    override var state: UIGestureRecognizer.State {
+        get { reportedState }
+        set { reportedState = newValue }
+    }
+
+    override func location(in view: UIView?) -> CGPoint { point }
 }
 
 /// Drive the real tap action with a completed recognizer and a deterministic

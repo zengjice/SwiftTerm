@@ -579,9 +579,19 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         link.isPaused = true
     }
     
+    open override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            stopSelectionAutoScroll()
+            hideSelectionMagnifier()
+            hideContextMenu()
+        }
+    }
+
     public func updateUiClosed() {
         stopSelectionAutoScroll()
         hideSelectionMagnifier()
+        hideContextMenu()
         self.link.invalidate()
     }
     
@@ -616,10 +626,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             selection.selectWordOrExpression(at: Position (col: loc.col, row: loc.row), in: terminal.displayBuffer)
             selection.selectionMode = .character
             enableSelectionPanGesture()
-            DispatchQueue.main.async {
-                self.showContextMenu(forRegion:  self.makeContextMenuRegionForSelection(), pos: loc)
-            }
-            
+            scheduleSelectionContextMenu(pos: loc)
         }
         lastLongSelect = nil
     }
@@ -653,12 +660,41 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
     }
     
+    private var contextMenuGeneration: UInt64 = 0
+
+    func cancelPendingContextMenu() {
+        contextMenuGeneration &+= 1
+    }
+
+    func hideContextMenu() {
+        cancelPendingContextMenu()
+        UIMenuController.shared.hideMenu()
+    }
+
+    /// Defers selection menu presentation to the next main-queue turn so the
+    /// triggering touch or menu-action dismissal cycle finishes before the menu
+    /// appears. Stale requests drop if selection ends or a new drag starts.
+    func scheduleSelectionContextMenu(pos: Position) {
+        contextMenuGeneration &+= 1
+        let generation = contextMenuGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.contextMenuGeneration == generation,
+                  self.selection.active,
+                  self.panSelectionGesture?.state != .began,
+                  self.panSelectionGesture?.state != .changed
+            else { return }
+            self.showContextMenu(forRegion: self.makeContextMenuRegionForSelection(), pos: pos)
+        }
+    }
+
     /// Shows the context menu for the terminal, the arguments play a key role:
     /// - Parameters:
     ///  - region: This is the location that we want to avoid having the menu being shown
     ///  - pos: the location where this was triggered in the buffer, it used at a later point
     ///  to auto-select a word
     func showContextMenu (forRegion: CGRect, pos: Position) {
+        cancelPendingContextMenu()
         var items: [UIMenuItem] = []
         
         lastLongSelect = pos
@@ -687,12 +723,28 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
                     
     func makeContextMenuRegionForSelection () -> CGRect {
-        let width = selection.isMultiLine ? frame.width : CGFloat(selection.end.col-selection.start.col)*cellDimension.width
-        
-        return CGRect (x: CGFloat (selection.start.col)*cellDimension.width,
-                       y: CGFloat (selection.start.row)*cellDimension.height,
-                       width: width,
-                       height: CGFloat (selection.end.row-selection.start.row+1)*cellDimension.height)
+        let (first, last) = Position.compare(selection.start, selection.end) == .after
+            ? (selection.end, selection.start)
+            : (selection.start, selection.end)
+        let isMultiLine = first.row != last.row
+        let x = isMultiLine ? 0 : CGFloat(first.col) * cellDimension.width
+        let width = isMultiLine
+            ? max(bounds.width, CGFloat(terminal.cols) * cellDimension.width)
+            : max(cellDimension.width, CGFloat(last.col - first.col) * cellDimension.width)
+        let rect = CGRect(
+            x: x,
+            y: CGFloat(first.row) * cellDimension.height,
+            width: width,
+            height: CGFloat(last.row - first.row + 1) * cellDimension.height
+        )
+        let viewport = visibleSelectionViewport()
+        if !viewport.isNull, !viewport.isEmpty {
+            let clipped = rect.intersection(viewport)
+            if !clipped.isNull, !clipped.isEmpty {
+                return clipped
+            }
+        }
+        return rect
     }
     
     @objc func longPress (_ gestureRecognizer: UILongPressGestureRecognizer)
@@ -814,7 +866,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         if selection.active {
             selection.selectNone()
             disableSelectionPanGesture()
-            UIMenuController.shared.hideMenu()
+            hideContextMenu()
             queuePendingDisplay()
             return
         }
@@ -834,7 +886,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 }
             } else {
                 if UIMenuController.shared.isMenuVisible {
-                    UIMenuController.shared.hideMenu()
+                    hideContextMenu()
                 } else {
                     let location = gestureRecognizer.location(in: gestureRecognizer.view)
                     let tapLoc = calculateTapHit(gesture: gestureRecognizer).grid
@@ -1166,6 +1218,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     @objc func panSelectionHandler (_ gestureRecognizer: UIPanGestureRecognizer) {
         switch gestureRecognizer.state {
         case .began:
+            if selection.active {
+                hideContextMenu()
+            }
             let hit = selectionHit(gestureRecognizer)
             if isNearSelectionHandle(hit) {
                 selection.pivot = abs(selection.start.row - hit.row) < 2 && abs(selection.start.col - hit.col) < 3
@@ -1191,12 +1246,13 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             stopSelectionAutoScroll()
             hideSelectionMagnifier()
             if selection.active {
-                showContextMenu(forRegion: makeContextMenuRegionForSelection(), pos: selectionHit(gestureRecognizer))
+                scheduleSelectionContextMenu(pos: selectionHit(gestureRecognizer))
             }
             break
         case .cancelled, .failed:
             stopSelectionAutoScroll()
             hideSelectionMagnifier()
+            hideContextMenu()
             selection.active = false
         default:
             break
@@ -1221,7 +1277,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         panMouseGesture = nil
     }
     
-    var panSelectionGesture: UIPanGestureRecognizer?
+    public private(set) var panSelectionGesture: UIPanGestureRecognizer?
+    var singleTapGesture: UITapGestureRecognizer?
+    var doubleTapGesture: UITapGestureRecognizer?
+    var tripleTapGesture: UITapGestureRecognizer?
 
     /// A selection drag only owns the touch when it begins on one of the two
     /// handles. Pans elsewhere fail immediately and fall through to the normal
@@ -1233,11 +1292,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
-    /// Gives a handle drag exclusive ownership of its touch. Scroll gestures
-    /// wait only until the selection pan decides whether the touch began on a
-    /// handle: a handle drag selects, while every other drag scrolls normally.
+    /// Gives a handle drag exclusive ownership of its touch. Scroll and tap
+    /// gestures wait only until the selection pan decides whether the touch
+    /// began on a handle: a handle drag selects, while every other drag scrolls
+    /// normally and stationary taps still complete on release.
     private func prioritizeSelectionPan (_ selectionPan: UIPanGestureRecognizer) {
         panGestureRecognizer.require(toFail: selectionPan)
+        singleTapGesture?.require(toFail: selectionPan)
+        doubleTapGesture?.require(toFail: selectionPan)
+        tripleTapGesture?.require(toFail: selectionPan)
 
         var ancestor = superview
         while let view = ancestor {
@@ -1255,14 +1318,15 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
         let gesture = UIPanGestureRecognizer (target: self, action: #selector(panSelectionHandler))
         gesture.maximumNumberOfTouches = 1
-        addGestureRecognizer(gesture)
         self.panSelectionGesture = gesture
+        addGestureRecognizer(gesture)
         prioritizeSelectionPan(gesture)
     }
     
     func disableSelectionPanGesture() {
         stopSelectionAutoScroll()
         hideSelectionMagnifier()
+        cancelPendingContextMenu()
         panSelectionGesture?.isEnabled = false
     }
     
@@ -1274,14 +1338,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         
         let singleTap = UITapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
+        singleTapGesture = singleTap
         
         let doubleTap = UITapGestureRecognizer (target: self, action: #selector(doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
+        doubleTapGesture = doubleTap
 
         let tripleTap = UITapGestureRecognizer (target: self, action: #selector(tripleTap(_:)))
         tripleTap.numberOfTapsRequired = 3
         addGestureRecognizer(tripleTap)
+        tripleTapGesture = tripleTap
 
         singleTap.require(toFail: doubleTap)
         doubleTap.require(toFail: tripleTap)
@@ -3145,6 +3212,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     open func selectionChanged(source: Terminal) {
+        if !selection.active {
+            cancelPendingContextMenu()
+        }
         if pendingSelectionChanged {
             return
         }
@@ -3167,7 +3237,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 #endif
             
             if !self.selection.active {
-                UIMenuController.shared.hideMenu()
+                self.hideContextMenu()
                 self.selection.selectNone()
                 self.disableSelectionPanGesture()
             }
