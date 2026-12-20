@@ -172,9 +172,65 @@ struct IOSSelectionTapTests {
 
         let pan = try #require(view.panSelectionGesture)
         #expect(view.observedSelectionPanOnAdd === pan)
+        #expect(view.longPressGesture != nil)
         #expect(view.singleTapGesture != nil)
         #expect(view.doubleTapGesture != nil)
         #expect(view.tripleTapGesture != nil)
+    }
+
+    @Test
+    func longPressIsRejectedOnSelectionHandleButAllowedElsewhere() throws {
+        let view = makeView()
+        let longPress = try #require(view.longPressGesture)
+
+        // Idle recognizer reports (0, 0). Without selection, long-press works normally.
+        #expect(view.gestureRecognizerShouldBegin(longPress))
+
+        // Select "hello" at columns 0..5, row 0 so (0, 0) hits the start handle.
+        tap(view, count: 2, column: 1)
+        #expect(view.selection.active)
+        #expect(!view.gestureRecognizerShouldBegin(longPress))
+
+        // Move selection away from (0, 0): long-press away from handles still opens the menu.
+        view.setSelectionRange(start: Position(col: 20, row: 4), end: Position(col: 25, row: 4))
+        #expect(view.gestureRecognizerShouldBegin(longPress))
+
+        // Clearing selection restores normal long-press everywhere.
+        view.clearSelection()
+        #expect(view.gestureRecognizerShouldBegin(longPress))
+    }
+
+    @Test
+    func detachingOrClosingAnotherTerminalPreservesActiveMenu() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
+        let viewA = makeView()
+        let viewB = makeView()
+        viewA.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        viewB.frame = CGRect(x: 0, y: 300, width: 400, height: 300)
+        window.addSubview(viewA)
+        window.addSubview(viewB)
+        defer { viewA.updateUiClosed() }
+
+        tap(viewA, count: 2, column: 1)
+        let pan = makeSelectionPan(viewA, column: 4, row: 0)
+        pan.state = .began
+        viewA.panSelectionHandler(pan)
+        pan.point = point(in: viewA, column: 10, row: 0)
+        pan.state = .changed
+        viewA.panSelectionHandler(pan)
+        pan.state = .ended
+        viewA.panSelectionHandler(pan)
+
+        // Detach and tear down sibling terminal B before viewA's deferred menu fires.
+        viewB.clearSelection()
+        viewB.removeFromSuperview()
+        viewB.updateUiClosed()
+
+        await flushMainQueue()
+
+        #expect(viewA.selection.active)
+        #expect(viewA.lastLongSelect == Position(col: 10, row: 0))
+        #expect(viewA.lastLongSelectRegion == viewA.makeContextMenuRegionForSelection())
     }
 
     @Test

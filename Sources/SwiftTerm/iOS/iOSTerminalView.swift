@@ -668,7 +668,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
     func hideContextMenu() {
         cancelPendingContextMenu()
-        UIMenuController.shared.hideMenu()
+        UIMenuController.shared.hideMenu(from: self)
     }
 
     /// Defers selection menu presentation to the next main-queue turn so the
@@ -1278,6 +1278,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     
     public private(set) var panSelectionGesture: UIPanGestureRecognizer?
+    var longPressGesture: UILongPressGestureRecognizer?
     var singleTapGesture: UITapGestureRecognizer?
     var doubleTapGesture: UITapGestureRecognizer?
     var tripleTapGesture: UITapGestureRecognizer?
@@ -1288,6 +1289,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     open override func gestureRecognizerShouldBegin (_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === panSelectionGesture {
             return isNearSelectionHandle(selectionHit(gestureRecognizer))
+        }
+        if gestureRecognizer === longPressGesture, isNearSelectionHandle(selectionHit(gestureRecognizer)) {
+            return false
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
@@ -1335,6 +1339,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         let longPress = UILongPressGestureRecognizer (target: self, action: #selector(longPress(_:)))
         longPress.minimumPressDuration = 0.7
         addGestureRecognizer(longPress)
+        longPressGesture = longPress
         
         let singleTap = UITapGestureRecognizer (target: self, action: #selector(singleTap(_:)))
         addGestureRecognizer(singleTap)
